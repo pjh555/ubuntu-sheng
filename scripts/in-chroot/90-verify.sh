@@ -86,10 +86,74 @@ if [[ "${AUTOLOGIN:-false}" == "true" ]]; then
     GNOME)
       # Ubuntu 的 GDM 读 /etc/gdm3/custom.conf（不是 Debian 的 daemon.conf）
       if grep -qE '^AutomaticLoginEnable[[:space:]]*=[[:space:]]*true' /etc/gdm3/custom.conf 2>/dev/null \
-         && grep -qE '^AutomaticLogin=' /etc/gdm3/custom.conf 2>/dev/null; then
+         && grep -qE "^AutomaticLogin=${USERNAME//./\\.}[[:space:]]*$" /etc/gdm3/custom.conf 2>/dev/null; then
         pass "GDM 自动登录已配置（/etc/gdm3/custom.conf）"
       else
         fail "GDM 自动登录未生效（检查 /etc/gdm3/custom.conf）"
+      fi
+      # GDM 50+ 运行时配置兜底：启动前把自动登录写进 /run/gdm3/custom.conf（优先级最高）
+      if [[ -x /usr/libexec/gdm-runtime-config ]]; then
+        dropin_bad=""
+        for gdm_unit in gdm.service gdm3.service; do
+          dropin="/etc/systemd/system/${gdm_unit}.d/10-sheng-autologin.conf"
+          if [[ ! -f "$dropin" ]] \
+             || ! grep -q 'gdm-runtime-config set daemon AutomaticLoginEnable true' "$dropin" \
+             || ! grep -q "gdm-runtime-config set daemon AutomaticLogin ${USERNAME}\$" "$dropin"; then
+            dropin_bad="$dropin_bad $dropin"
+          fi
+        done
+        if [[ -z "$dropin_bad" ]]; then
+          pass "GDM 运行时自动登录配置已写入 systemd drop-in（gdm.service + gdm3.service）"
+        else
+          fail "GDM 运行时自动登录 drop-in 缺失或不完整:$dropin_bad"
+        fi
+      else
+        skip "gdm-runtime-config 不存在，仅使用静态 custom.conf"
+      fi
+      # AccountsService / .dmrc：GDM 自动登录前会用 AccountsService 判断用户是否存在
+      acct="/var/lib/AccountsService/users/$USERNAME"
+      if [[ -f "$acct" ]] \
+         && grep -qx 'SystemAccount=false' "$acct" \
+         && grep -qx 'Session=gnome' "$acct"; then
+        pass "AccountsService 用户文件已配置（$acct）"
+      else
+        fail "AccountsService 用户文件缺失或不完整: $acct"
+      fi
+      if [[ -f "/home/$USERNAME/.dmrc" ]] \
+         && grep -qx 'Session=gnome' "/home/$USERNAME/.dmrc" \
+         && [[ "$(stat -c '%U' "/home/$USERNAME/.dmrc" 2>/dev/null)" == "$USERNAME" ]]; then
+        pass "~/.dmrc 默认 GNOME 会话已配置且归属正确"
+      else
+        fail "/home/$USERNAME/.dmrc 缺失、会话不是 gnome 或归属错误"
+      fi
+      # 桌面屏幕键盘：系统级 dconf profile + local.d + 编译产物
+      if [[ -f /etc/dconf/profile/user ]] \
+         && grep -qx 'system-db:local' /etc/dconf/profile/user; then
+        pass "dconf user profile 已包含 system-db:local"
+      else
+        fail "/etc/dconf/profile/user 未包含 system-db:local（系统级屏幕键盘配置不会生效）"
+      fi
+      if [[ -f /etc/dconf/db/local.d/00-sheng-screen-keyboard ]] \
+         && grep -qx 'screen-keyboard-enabled=true' /etc/dconf/db/local.d/00-sheng-screen-keyboard; then
+        pass "GNOME 屏幕键盘（桌面）已启用"
+      else
+        fail "缺少桌面屏幕键盘 dconf key 文件"
+      fi
+      if [[ -f /etc/dconf/db/local ]]; then
+        pass "系统级 dconf 数据库已编译（/etc/dconf/db/local）"
+      else
+        fail "系统级 dconf 数据库未编译（/etc/dconf/db/local 缺失）"
+      fi
+      # GDM greeter 屏幕键盘
+      if grep -qE '^screen-keyboard-enabled[[:space:]]*=[[:space:]]*true' /etc/gdm3/greeter.dconf-defaults 2>/dev/null; then
+        pass "GDM greeter 屏幕键盘已启用（greeter.dconf-defaults）"
+      else
+        fail "GDM greeter 屏幕键盘未启用（检查 /etc/gdm3/greeter.dconf-defaults）"
+      fi
+      if [[ -s /var/lib/gdm3/greeter-dconf-defaults ]]; then
+        pass "GDM greeter dconf 已预编译"
+      else
+        fail "GDM greeter dconf 未预编译（/var/lib/gdm3/greeter-dconf-defaults）"
       fi
       ;;
     "KDE Plasma")
@@ -186,6 +250,33 @@ fi
 
 if [[ "${LANGUAGE:-None (C.UTF-8)}" != "None (C.UTF-8)" ]]; then
   grep -q "${LANGUAGE}" /etc/default/locale 2>/dev/null && pass "locale 已写入: $LANGUAGE" || fail "locale 未写入"
+fi
+
+# 5c) 快充认证链路：rootfs 侧组件 + 对应内核模块
+# 小米 MiPPS/PD 认证依赖 xiaomi-mipps-auth（udev 触发）+ 内核 Xiaomi 属性。
+if dpkg-query -W -f='${Status}' xiaomi-mipps-auth 2>/dev/null | grep -q "install ok installed"; then
+  pass "xiaomi-mipps-auth 包已安装"
+else
+  fail "xiaomi-mipps-auth 包未安装（快充认证无法运行）"
+fi
+for f in /usr/libexec/xiaomi-mipps-auth \
+         /usr/lib/systemd/system/xiaomi-mipps-auth.service \
+         /usr/lib/udev/rules.d/90-xiaomi-mipps-auth.rules; do
+  [[ -e "$f" ]] && pass "存在 $f" || fail "缺少 $f"
+done
+if [[ -f /usr/lib/udev/rules.d/90-xiaomi-mipps-auth.rules ]] \
+   && grep -q 'xiaomi-mipps-auth.service' /usr/lib/udev/rules.d/90-xiaomi-mipps-auth.rules; then
+  pass "udev 已挂接 xiaomi-mipps-auth.service"
+else
+  fail "udev 规则没有触发 xiaomi-mipps-auth.service"
+fi
+if [[ -n "${KVER:-}" ]]; then
+  battmgr_ko="$(find "/usr/lib/modules/$KVER" -name 'qcom_battmgr.ko*' -print -quit 2>/dev/null || true)"
+  if [[ -n "$battmgr_ko" ]]; then
+    pass "内核包含 qcom_battmgr 模块: ${battmgr_ko#/usr/lib/modules/$KVER/}"
+  else
+    fail "内核模块目录缺少 qcom_battmgr.ko（Xiaomi 充电属性不会出现）"
+  fi
 fi
 
 # 6) policy-rc.d 必须已移除

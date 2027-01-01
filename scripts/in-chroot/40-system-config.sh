@@ -115,7 +115,107 @@ case "$DESKTOP" in
       fi
       # Debian 系兼容：Ubuntu 不读该文件，写出无害
       printf '[daemon]\nAutomaticLoginEnable=true\nAutomaticLogin=%s\n' "$USERNAME" > /etc/gdm3/daemon.conf
+
+      # GDM 50 起还会优先读取 /run/gdm3/custom.conf。启动时由 gdm-runtime-config
+      # 重新写入自动登录配置，避免任何静态 custom.conf 解析/权限差异导致回退登录界面。
+      if [[ -x /usr/libexec/gdm-runtime-config ]]; then
+        # Ubuntu 26.04 的 /usr/lib/systemd/system/gdm3.service 是指向 gdm.service
+        # 的符号链接，实际加载的单元名可能是 gdm.service；两个名字都挂 drop-in，
+        # 避免 systemd 规范化单元名后漏掉我们的 ExecStartPre。
+        for gdm_unit in gdm.service gdm3.service; do
+          install -d "/etc/systemd/system/${gdm_unit}.d"
+          cat > "/etc/systemd/system/${gdm_unit}.d/10-sheng-autologin.conf" <<EOF
+[Unit]
+Wants=accounts-daemon.service
+After=accounts-daemon.service
+
+[Service]
+ExecStartPre=/usr/libexec/gdm-runtime-config set daemon AutomaticLoginEnable true
+ExecStartPre=/usr/libexec/gdm-runtime-config set daemon AutomaticLogin ${USERNAME}
+EOF
+        done
+      else
+        warn "未找到 /usr/libexec/gdm-runtime-config，仅依赖 /etc/gdm3/custom.conf"
+      fi
     fi
+
+    # AccountsService 把用户标记为普通交互账户，并让 GDM/.dmrc 默认选择 GNOME 会话。
+    # 旧的自动登录失败案例里 /var/lib/AccountsService/users 是空的；补齐后即使
+    # 自动登录被跳过，GDM 也能稳定列出用户并启动 gnome Wayland 会话。
+    install -d -m 0755 /var/lib/AccountsService/users
+    cat > "/var/lib/AccountsService/users/$USERNAME" <<EOF
+[User]
+Language=
+Session=gnome
+XSession=gnome
+SystemAccount=false
+EOF
+    chown root:root "/var/lib/AccountsService/users/$USERNAME"
+    chmod 0600 "/var/lib/AccountsService/users/$USERNAME"
+
+    install -d -m 0700 -o "$USERNAME" -g "$USERNAME" "/home/$USERNAME/.config"
+    cat > "/home/$USERNAME/.dmrc" <<'EOF'
+[Desktop]
+Session=gnome
+EOF
+    chown "$USERNAME:$USERNAME" "/home/$USERNAME/.dmrc" "/home/$USERNAME/.config"
+    chmod 0644 "/home/$USERNAME/.dmrc"
+    chmod 0700 "/home/$USERNAME/.config"
+
+    # -----------------------------------------------------------------------
+    # GNOME 屏幕键盘：桌面用户与 GDM 登录界面都要默认开启
+    # -----------------------------------------------------------------------
+    log "配置 GNOME 屏幕键盘（桌面 + GDM greeter）"
+
+    # 桌面会话读取系统级 dconf：/etc/dconf/profile/user 必须包含 system-db:local，
+    # 且 local.d 需要编译为 /etc/dconf/db/local。
+    install -d /etc/dconf/profile /etc/dconf/db/local.d
+    if [[ ! -f /etc/dconf/profile/user ]]; then
+      printf 'user-db:user\nsystem-db:local\n' > /etc/dconf/profile/user
+    elif ! grep -qx 'system-db:local' /etc/dconf/profile/user; then
+      if ! grep -q '^user-db:' /etc/dconf/profile/user; then
+        printf 'user-db:user\n' >> /etc/dconf/profile/user
+      fi
+      printf 'system-db:local\n' >> /etc/dconf/profile/user
+    fi
+    cat > /etc/dconf/db/local.d/00-sheng-screen-keyboard <<'EOF'
+[org/gnome/desktop/a11y/applications]
+screen-keyboard-enabled=true
+EOF
+    if command -v dconf >/dev/null 2>&1; then
+      dconf update || warn "dconf update 失败，尝试直接编译 local 数据库"
+      if [[ ! -f /etc/dconf/db/local ]]; then
+        dconf compile /etc/dconf/db/local /etc/dconf/db/local.d \
+          || warn "dconf compile 失败（系统级屏幕键盘配置可能未编译）"
+      fi
+    else
+      warn "dconf 命令不存在，无法编译系统级 dconf 数据库"
+    fi
+
+    # GDM greeter 使用独立的 dconf profile（gdm）；Ubuntu 上
+    # /usr/share/gdm/dconf/90-debian-settings 软链到 /etc/gdm3/greeter.dconf-defaults。
+    # gdm.service 启动时 generate-config 会把它编译成
+    # /var/lib/gdm3/greeter-dconf-defaults，这里同时预编译一份用于校验和兜底。
+    if [[ -f /etc/gdm3/greeter.dconf-defaults ]] \
+       && ! grep -qE '^[[:space:]]*screen-keyboard-enabled[[:space:]]*=' /etc/gdm3/greeter.dconf-defaults; then
+      if grep -q '^\[org/gnome/desktop/a11y/applications\]' /etc/gdm3/greeter.dconf-defaults; then
+        sed -i '/^\[org\/gnome\/desktop\/a11y\/applications\]/a screen-keyboard-enabled=true' /etc/gdm3/greeter.dconf-defaults
+      else
+        printf '\n[org/gnome/desktop/a11y/applications]\nscreen-keyboard-enabled=true\n' >> /etc/gdm3/greeter.dconf-defaults
+      fi
+    fi
+    if id gdm >/dev/null 2>&1; then
+      install -d -m 0711 -o gdm -g gdm /var/lib/gdm3
+      if command -v dconf >/dev/null 2>&1 && [[ -d /usr/share/gdm/dconf ]]; then
+        if dconf compile /var/lib/gdm3/greeter-dconf-defaults /usr/share/gdm/dconf; then
+          chown gdm:gdm /var/lib/gdm3/greeter-dconf-defaults
+          chmod 0644 /var/lib/gdm3/greeter-dconf-defaults
+        else
+          warn "预编译 GDM greeter dconf 失败（启动时 generate-config 会重试）"
+        fi
+      fi
+    fi
+
     systemctl enable gdm3.service || warn "启用 gdm3 失败"
     systemctl set-default graphical.target
     ;;

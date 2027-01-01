@@ -10,4 +10,7 @@ nautilus
 gnome-tweaks
 xdg-desktop-portal-gnome
 gdm3
+# 自动登录/账户文件与系统级 dconf（屏幕键盘）依赖：显式列出，避免桌面元包变化时被裁掉
+accountsservice
+dconf-cli
 pipewire-alsa
