@@ -27,13 +27,26 @@ rm -rf "$SRC" "$PKGDIR"
 echo "[build-kernel] 克隆 $KERNEL_REPO ($KERNEL_BRANCH)"
 git clone "$KERNEL_REPO" --branch "$KERNEL_BRANCH" --depth 1 "$SRC"
 
-install -Dm644 "$KERNEL_CONFIG" "$SRC/.config"
-
 export CCACHE_DIR="${CCACHE_DIR:-$HOME/.ccache}"
 export PATH="/usr/lib/ccache:$PATH"
 export CC="ccache clang"
 export CXX="ccache clang++"
 export AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf STRIP=llvm-strip
+
+# 较新的内核分支（如 sheng-7.3.6）把 sm8550.config 改成 arm64 defconfig
+# 的配置片段（放在 arch/arm64/configs/ 下），新版必须叠加在该分支的
+# defconfig 上才能启用新驱动（例如 QCOM_SPMI_ADC5_GEN3）。旧分支没有
+# 该文件时，回退到工作流仓库中的完整 .config，并补齐新增符号的默认值。
+KCONFIG_NAME="$(basename "$KERNEL_CONFIG")"
+if [[ -f "$SRC/arch/arm64/configs/$KCONFIG_NAME" ]]; then
+  echo "[build-kernel] 使用内核分支自带配置片段: arch/arm64/configs/$KCONFIG_NAME"
+  make -C "$SRC" ARCH=arm64 LLVM=1 defconfig
+  make -C "$SRC" ARCH=arm64 LLVM=1 "$KCONFIG_NAME"
+else
+  echo "[build-kernel] 内核分支无配置片段，使用工作流仓库完整配置: $KERNEL_CONFIG"
+  install -Dm644 "$KERNEL_CONFIG" "$SRC/.config"
+  make -C "$SRC" ARCH=arm64 LLVM=1 olddefconfig
+fi
 
 JOBS="$(nproc)"
 echo "[build-kernel] 编译中 (JOBS=$JOBS)"
